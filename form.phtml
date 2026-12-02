@@ -85,13 +85,13 @@ if ($this->from == 'invoice') {
                         value: '<?php echo sprintf("%01.2f", round($this->amount, 2)); ?>',
                         currency_code: '<?php echo $this->currency;?>'
                     },
-                    description: '<?php echo $this->user->lang("Invoice")." #".$this->invoiceId;?>'
+                    description: <?php echo json_encode($this->user->lang("Invoice")." #".$this->invoiceId, JSON_HEX_TAG | JSON_HEX_AMP); ?>
                     <?php } elseif ($this->from == 'signup') { ?>
                     amount: {
                         value: Number(document.getElementById("totalPay_raw").value).toFixed(2),
                         currency_code: '<?php echo $this->Currency;?>'
                     },
-                    description: '<?php echo $this->user->lang("New Order");?>'
+                    description: <?php echo json_encode($this->user->lang("New Order"), JSON_HEX_TAG | JSON_HEX_AMP); ?>
                     <?php } ?>
                 }]
             });
@@ -100,18 +100,49 @@ if ($this->from == 'invoice') {
         // Authorize the order. The funds are held but not captured yet;
         // the server verifies and captures them after running its own checks.
         onApprove: function(data, actions) {
-            return actions.order.authorize()
-                .then(function (data2) {
-                    var paypalauthorization = data2.purchase_units[0].payments.authorizations[0];
-                    document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_ID').value = paypalauthorization.id;
-                    document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_State').value = paypalauthorization.status;
-                    document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_Amount').value = paypalauthorization.amount.value;
-                    document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_Currency').value = paypalauthorization.amount.currency_code;
+            // When the buyer's funding source is declined, PayPal recommends restarting the flow
+            // so the buyer can choose a different funding source instead of abandoning the order.
+            var isInstrumentDeclined = function (response) {
+                if (response && Array.isArray(response.details) && response.details[0] && response.details[0].issue === 'INSTRUMENT_DECLINED') {
+                    return true;
+                }
 
-                    <?php if ($this->from == 'invoice' || $this->from == 'signup') { ?>
-                    $('#submitButton').click();
-                    <?php } ?>
-                });
+                var message = (response && typeof response.message === 'string') ? response.message : String(response);
+                return message.indexOf('INSTRUMENT_DECLINED') !== -1;
+            };
+
+            return actions.order.authorize().then(
+                function (data2) {
+                    if (isInstrumentDeclined(data2)) {
+                        return actions.restart();
+                    }
+
+                    // The authorization succeeded, so a hold may now exist. Errors from here on must
+                    // not reach onError, which tells the buyer they were not charged and to try again.
+                    try {
+                        var paypalauthorization = data2.purchase_units[0].payments.authorizations[0];
+                        document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_ID').value = paypalauthorization.id;
+                        document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_State').value = paypalauthorization.status;
+                        document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_Amount').value = paypalauthorization.amount.value;
+                        document.getElementById('<?php echo $pluginFolderName; ?>_Transaction_Currency').value = paypalauthorization.amount.currency_code;
+
+                        <?php if ($this->from == 'invoice' || $this->from == 'signup') { ?>
+                        $('#submitButton').click();
+                        <?php } ?>
+                    } catch (error) {
+                        console.log(error);
+                        clientexec.error(<?php echo json_encode($this->user->lang("PayPal approved this payment, but it could not be submitted. Please do not pay again. Contact support so we can complete your payment."), JSON_HEX_TAG | JSON_HEX_AMP); ?>);
+                    }
+                },
+                function (error) {
+                    // Only failures of the authorization itself reach here
+                    if (isInstrumentDeclined(error)) {
+                        return actions.restart();
+                    }
+                    // Any other failure is passed on to onError
+                    throw error;
+                }
+            );
         },
 
         onCancel: function (data, actions) {
@@ -120,7 +151,7 @@ if ($this->from == 'invoice') {
         },
         onError: function (error) {
             console.log(error);
-            clientexec.error("<?php echo $this->user->lang("An internal service error has occurred in Paypal. Please try again");?>");
+            clientexec.error(<?php echo json_encode($this->user->lang("PayPal could not complete this payment. You have not been charged, and any pending hold on your card will be released by your bank. Please try again or use another payment method."), JSON_HEX_TAG | JSON_HEX_AMP); ?>);
         }
     }).render('#paypal-button');
 </script>

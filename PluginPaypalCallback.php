@@ -94,8 +94,14 @@ class PluginPaypalCallback extends PluginCallback
                 header('Location: ' . $return_url);
                 exit;
             } else {
-                $response = file_get_contents("php://input");
-                $response = json_decode($response, true);
+                $rawResponse = (string) file_get_contents("php://input");
+
+                if (!$testing && !$this->verifyWebhookSignature($rawResponse)) {
+                    CE_Lib::log(1, 'Paypal webhook ignored: signature could not be verified');
+                    return;
+                }
+
+                $response = json_decode($rawResponse, true);
                 CE_Lib::log(4, 'Paypal Response: ' . print_r($response, true));
 
                 $logOK = $this->_logPaypalCallback(true, $response);
@@ -553,7 +559,7 @@ class PluginPaypalCallback extends PluginCallback
                 if ($gatewayPlugin->TransExists($transactionId)) {
                     $transaction = "Paypal transaction verification has failed. Transaction ID already used: " . $transactionId;
                     CE_Lib::log(4, $transaction);
-                    $gatewayPlugin->PaymentRejected($transaction);
+                    $gatewayPlugin->PaymentRejected($transaction, false);
                     exit;
                 }
 
@@ -567,7 +573,7 @@ class PluginPaypalCallback extends PluginCallback
 
             if (!$verifiedCapture) {
                 $transaction = "Paypal transaction verification has failed.";
-                $gatewayPlugin->PaymentRejected($transaction);
+                $gatewayPlugin->PaymentRejected($transaction, false);
                 exit;
             }
 
@@ -747,9 +753,8 @@ class PluginPaypalCallback extends PluginCallback
                 CE_Lib::log(4, "Callback has been verified successfully");
                 break;
             } elseif (strpos($res, "INVALID") !== false) {
-                CE_Lib::log(4, "Callback verification returned 'INVALID'");
-                $transaction = "Paypal IPN returned INVALID to Confirmation.";
-                $cPlugin->PaymentRejected($transaction);
+                // Not sent by PayPal, so nothing is recorded against the invoice.
+                CE_Lib::log(4, "Callback verification returned 'INVALID'. Callback ignored.");
 
                 //return;
                 $exit = true;
@@ -786,6 +791,12 @@ class PluginPaypalCallback extends PluginCallback
                 }
             }
             exit;
+        }
+
+        // A verified IPN only proves PayPal sent it, not that it's for this merchant's account.
+        if (!$testing && !$this->isOwnReceiver()) {
+            CE_Lib::log(1, 'Paypal callback ignored: receiver ' . ($_POST['receiver_email'] ?? '') . ' / ' . ($_POST['business'] ?? '') . ' does not match the configured PayPal User ID');
+            return;
         }
 
         // Comfirm the callback before assuming anything
@@ -916,6 +927,15 @@ class PluginPaypalCallback extends PluginCallback
             }
         }
 
+        // mc_gross is in mc_currency, so it can only be applied to an invoice in the same currency.
+        if (
+            isset($_POST['mc_currency']) && $_POST['mc_currency'] !== ''
+            && strcasecmp($_POST['mc_currency'], (string) $cPlugin->m_Invoice->getCurrency()) !== 0
+        ) {
+            CE_Lib::log(1, 'Paypal callback ignored: currency ' . $_POST['mc_currency'] . ' does not match invoice ' . $cPlugin->m_ID . ' currency ' . $cPlugin->m_Invoice->getCurrency());
+            return;
+        }
+
         //Add plugin details
         $cPlugin->setAmount($ppPayAmount);
         $cPlugin->m_TransactionID = $ppTransID;
@@ -923,7 +943,6 @@ class PluginPaypalCallback extends PluginCallback
         $cPlugin->m_Last4 = "NA";
 
         // Manage the payment
-        // TODO check that receiver_email is an email address in your PayPal account
         if ($tIsRecurring && $ppTransType != 'refund' && $ppPayStatus != 'Refunded') {
             // Uncomment to test payment failures through subscription cancellations
             // if ($ppTransType == 'subscr_cancel') $ppTransType = 'subscr_failed';
@@ -1283,6 +1302,95 @@ class PluginPaypalCallback extends PluginCallback
         curl_close($ch);
 
         return $response;
+    }
+
+    /**
+     * Check that the IPN was sent for the PayPal account configured in the plugin.
+     *
+     * @return bool
+     */
+    private function isOwnReceiver()
+    {
+        $userId = trim((string) $this->settings->get('plugin_paypal_User ID'));
+
+        if ($userId === '') {
+            return false;
+        }
+
+        foreach (array('receiver_email', 'business') as $field) {
+            if (isset($_POST[$field]) && strcasecmp(trim($_POST[$field]), $userId) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Verify a REST webhook notification signature with PayPal.
+     *
+     * The webhook id is looked up from the webhooks registered for this callback URL.
+     * https://developer.paypal.com/docs/api/webhooks/v1/#verify-webhook-signature_post
+     *
+     * @param string $rawBody Raw request body, exactly as received.
+     *
+     * @return bool
+     */
+    private function verifyWebhookSignature($rawBody)
+    {
+        $headers = array(
+            'auth_algo'         => 'HTTP_PAYPAL_AUTH_ALGO',
+            'cert_url'          => 'HTTP_PAYPAL_CERT_URL',
+            'transmission_id'   => 'HTTP_PAYPAL_TRANSMISSION_ID',
+            'transmission_sig'  => 'HTTP_PAYPAL_TRANSMISSION_SIG',
+            'transmission_time' => 'HTTP_PAYPAL_TRANSMISSION_TIME',
+        );
+
+        $fields = array();
+        foreach ($headers as $field => $serverKey) {
+            if (!isset($_SERVER[$serverKey]) || $_SERVER[$serverKey] === '') {
+                CE_Lib::log(4, 'Paypal webhook verification failed: missing ' . $field);
+                return false;
+            }
+            $fields[$field] = $_SERVER[$serverKey];
+        }
+
+        if ($rawBody === '' || json_decode($rawBody) === null) {
+            return false;
+        }
+
+        $access_token = $this->getAnAccessToken();
+        $authHeader = array(
+            'Content-Type: application/json',
+            'Authorization: Bearer ' . $access_token
+        );
+
+        $webhooks = $this->makeRequest('notifications/webhooks', $authHeader, false, 'GET');
+        if (!isset($webhooks['webhooks']) || !is_array($webhooks['webhooks'])) {
+            CE_Lib::log(4, 'Paypal webhook verification failed: could not list webhooks');
+            return false;
+        }
+
+        foreach ($webhooks['webhooks'] as $webhook) {
+            if (
+                !isset($webhook['id'], $webhook['url'])
+                || strpos($webhook['url'], 'plugins/gateways/paypal/callback') === false
+            ) {
+                continue;
+            }
+
+            // The event is embedded as received; re-encoding it can break the signature.
+            $fields['webhook_id'] = $webhook['id'];
+            $data = mb_substr(json_encode($fields), 0, -1) . ',"webhook_event":' . $rawBody . '}';
+
+            $result = $this->makeRequest('notifications/verify-webhook-signature', $authHeader, $data, 'POST');
+            if (isset($result['verification_status']) && $result['verification_status'] === 'SUCCESS') {
+                return true;
+            }
+        }
+
+        CE_Lib::log(4, 'Paypal webhook verification failed');
+        return false;
     }
 
     function _requestConfirmation($testing)

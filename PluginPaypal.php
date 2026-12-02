@@ -179,8 +179,22 @@ class PluginPaypal extends GatewayPlugin
             $this->db->query($query2, $subscription_id);
 
             //Clear Subscription id from Unpaid, Pending or Partially Paid invoices
+            $affectedInvoices = array();
+            $query3 = "SELECT id FROM invoice WHERE status IN (0, 4, 5) AND subscription_id = ? ";
+            $result3 = $this->db->query($query3, $subscription_id);
+            while ($row3 = $result3->fetch()) {
+                $affectedInvoices[] = $row3['id'];
+            }
+
             $query3 = "UPDATE invoice SET subscription_id = '' WHERE status IN (0, 4, 5) AND subscription_id = ? ";
             $this->db->query($query3, $subscription_id);
+
+            //Without the subscription, Unpaid invoices can be changed again, so their entry descriptions are no longer frozen
+            include_once 'modules/billing/models/InvoiceEntriesGateway.php';
+            $invoiceEntriesGateway = new InvoiceEntriesGateway($this->user);
+            foreach ($affectedInvoices as $affectedInvoiceId) {
+                $invoiceEntriesGateway->syncInvoiceFreezeState($affectedInvoiceId);
+            }
         }
     }
 
